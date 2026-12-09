@@ -1,0 +1,71 @@
+name: Build mod jar
+
+# Put project zips into the folder  uploads/  of the repo and push.
+# The newest zip (by commit time, then by name) is unpacked and built into a Forge 1.20.1 jar.
+on:
+  push:
+    paths: ['uploads/**.zip', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick newest zip
+        id: pick
+        run: |
+          best=""; bestt=0
+          while IFS= read -r -d '' f; do
+            t=$(git log -1 --format=%ct -- "$f"); t=${t:-0}
+            if [ "$t" -gt "$bestt" ] || { [ "$t" -eq "$bestt" ] && [[ "$f" > "$best" ]]; }; then best="$f"; bestt=$t; fi
+          done < <(find . -path ./.git -prune -o -type f -iname '*.zip' -print0)
+          [ -n "$best" ] || { echo "::error::No .zip found (put it in uploads/)"; exit 1; }
+          echo "Newest zip: $best"
+          echo "zip=$best" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack
+        id: unpack
+        run: |
+          rm -rf "$RUNNER_TEMP/proj" && mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q -o "${{ steps.pick.outputs.zip }}" -d "$RUNNER_TEMP/proj"
+          bg=$(find "$RUNNER_TEMP/proj" -name build.gradle -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          [ -n "$bg" ] || { echo "::error::No build.gradle inside the zip"; exit 1; }
+          dir=$(dirname "$bg"); echo "Project dir: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Gradle 8.8 is installed here, so the build works even if the zip has no gradle wrapper jar.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Build
+        working-directory: ${{ steps.unpack.outputs.dir }}
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Collect jar
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/jars"
+          find "${{ steps.unpack.outputs.dir }}/build/libs" -name '*.jar' ! -name '*-sources.jar' ! -name '*-slim.jar' -exec cp {} "$GITHUB_WORKSPACE/jars/" \;
+          ls -la "$GITHUB_WORKSPACE/jars"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-jar
+          path: jars/*.jar
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-reports
+          path: ${{ steps.unpack.outputs.dir }}/build/reports
+          if-no-files-found: ignore
