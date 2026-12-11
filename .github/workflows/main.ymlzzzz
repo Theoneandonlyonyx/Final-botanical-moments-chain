@@ -1,0 +1,117 @@
+name: Build mod jar
+
+# Upload a project zip to  uploads/  (GitHub web upload = a commit = a push). That is all: this workflow starts by itself,
+# builds the zip you just uploaded into a Forge 1.20.1 jar, and cancels every other queued / running workflow run in the repo.
+on:
+  push:
+    paths: ['uploads/**.zip', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+# a newer upload cancels an older build of this workflow
+concurrency:
+  group: build-mod-jar
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: write   # only needed to cancel the other workflow runs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.parallel=true -Dorg.gradle.caching=true
+    steps:
+      # priority: stop every other run (other workflows, older runs) so this build gets the runner time. Delete this step to keep them.
+      - name: Cancel other runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for s in in_progress queued; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=$s&per_page=100" --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID) | .id" |
+              while read -r id; do gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true; done
+          done
+
+      # Fast checkout: no file contents, no zips. Full history is only fetched as names (blobless), the one needed zip is read with git show.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: true
+
+      - name: Pick the zip you just uploaded
+        id: pick
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000; before='${{ github.event.before }}'; cand=""
+          if [ "${{ github.event_name }}" = push ] && [ "$before" != "$zero" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+            cand=$(git diff --name-only --diff-filter=AMR "$before" "$GITHUB_SHA" -- ':(icase)uploads/*.zip' || true)   # zips added / changed by THIS push
+          fi
+          [ -n "$cand" ] || cand=$(git ls-tree -r --name-only "$GITHUB_SHA" -- uploads | grep -i '\.zip$' || true)      # manual run: all zips
+          [ -n "$cand" ] || { echo "::error::No .zip found in uploads/"; exit 1; }
+          best=""; bestt=0
+          while IFS= read -r f; do
+            t=$(git log -1 --format=%ct "$GITHUB_SHA" -- "$f"); t=${t:-0}
+            if [ "$t" -gt "$bestt" ] || { [ "$t" -eq "$bestt" ] && [[ "$f" > "$best" ]]; }; then best="$f"; bestt=$t; fi
+          done <<< "$cand"
+          echo "Zip: $best"
+          git show "$GITHUB_SHA:$best" > "$RUNNER_TEMP/project.zip"
+          echo "name=$(basename "$best" .zip)" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack
+        id: unpack
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/proj" && mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q -o "$RUNNER_TEMP/project.zip" -d "$RUNNER_TEMP/proj"
+          bg=$(find "$RUNNER_TEMP/proj" -maxdepth 4 -name build.gradle -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          [ -n "$bg" ] || { echo "::error::No build.gradle inside the zip"; exit 1; }
+          dir=$(dirname "$bg"); echo "Project dir: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          # cache key = only the lines that decide what ForgeGradle downloads (not the mod version, which changes with every zip)
+          echo "deps=$(cat "$dir"/build.gradle "$dir"/settings.gradle "$dir"/gradle.properties 2>/dev/null | grep -E 'minecraft|forge|mappings|plugins|id |gradle' | grep -viE 'version *= *.[0-9.]+-v' | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Gradle 8.8 is installed here, so it works even if the zip has no wrapper jar. Its own cache is off: the key would depend on the repo, not on the zip.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+          cache-disabled: true
+
+      # ForgeGradle downloads / decompiles Minecraft (the slow part, several minutes). Cached by the dependency lines, so only the very first run pays for it.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: forge-${{ steps.unpack.outputs.deps }}
+          restore-keys: forge-
+
+      - name: Build
+        working-directory: ${{ steps.unpack.outputs.dir }}
+        run: gradle assemble --no-daemon --console=plain --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mod-jar-${{ steps.pick.outputs.name }}
+          path: |
+            ${{ steps.unpack.outputs.dir }}/build/libs/*.jar
+            !${{ steps.unpack.outputs.dir }}/build/libs/*-sources.jar
+            !${{ steps.unpack.outputs.dir }}/build/libs/*-slim.jar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-reports
+          path: ${{ steps.unpack.outputs.dir }}/build/reports
+          if-no-files-found: ignore
+          retention-days: 3
